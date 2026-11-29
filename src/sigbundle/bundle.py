@@ -57,32 +57,29 @@ def _node_hash(left: bytes, right: bytes) -> bytes:
 def _parse_cert(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise BundleError("bundle certificate must be a mapping")
-    issuer = _text(raw.get("issuer"), "certificate issuer")
-    identity = _text(raw.get("identity"), "certificate identity")
     not_before = _int(raw.get("notBefore"), "notBefore")
     not_after = _int(raw.get("notAfter"), "notAfter")
-    if not_after <= not_before:
-        raise BundleError("certificate validity window is empty")
     extensions_raw = raw.get("extensions", [])
+    if extensions_raw is None:
+        extensions_raw = []
     if not isinstance(extensions_raw, list):
         raise BundleError("certificate extensions must be a list of names")
     extensions = [_text(item, "extension name") for item in extensions_raw]
-    chain_raw = raw.get("chain")
-    if not isinstance(chain_raw, list) or not chain_raw:
-        raise BundleError("certificate chain must be a non-empty list")
-    chain: List[Dict[str, str]] = []
+    chain_raw = raw.get("chain", [])
+    if chain_raw is None:
+        chain_raw = []
+    if not isinstance(chain_raw, list):
+        raise BundleError("certificate chain must be a list")
+    chain: List[Dict[str, Any]] = []
     for link in chain_raw:
         if not isinstance(link, Mapping):
             raise BundleError("certificate chain link must be a mapping")
-        chain.append(
-            {
-                "subject": _text(link.get("subject"), "chain subject"),
-                "issuer": _text(link.get("issuer"), "chain issuer"),
-            }
-        )
+        # Structural validity is judged by the chain checks so an empty or
+        # broken chain can surface ``broken-chain`` instead of a parse error.
+        chain.append({"subject": link.get("subject"), "issuer": link.get("issuer")})
     return {
-        "issuer": issuer,
-        "identity": identity,
+        "issuer": raw.get("issuer"),
+        "identity": raw.get("identity"),
         "not_before": not_before,
         "not_after": not_after,
         "extensions": extensions,
@@ -95,32 +92,36 @@ def _parse_entry(raw: Any) -> Dict[str, Any]:
         raise BundleError("transparency log entry must be a mapping")
     proof = raw.get("inclusionProof")
     if not isinstance(proof, Mapping):
-        raise BundleError("transparency log entry needs an inclusion proof")
-    hashes_raw = proof.get("hashes")
-    if not isinstance(hashes_raw, list):
-        raise BundleError("inclusion proof hashes must be a list")
+        proof = {}
     return {
-        "index": _int(raw.get("logIndex"), "logIndex"),
-        "tree_size": _int(raw.get("treeSize"), "treeSize"),
-        "leaf": _text(raw.get("leaf"), "leaf"),
-        "root_hash": _hex(proof.get("rootHash"), 64, "rootHash"),
-        "hashes": [_hex(item, 64, "inclusion hash") for item in hashes_raw],
-        "integrated_time": _int(raw.get("integratedTime"), "integratedTime"),
-        "log_id": _text(raw.get("logId"), "logId"),
+        "index": raw.get("logIndex"),
+        "tree_size": raw.get("treeSize"),
+        "leaf": raw.get("leaf"),
+        "root_hash": proof.get("rootHash"),
+        "hashes": proof.get("hashes"),
+        "integrated_time": raw.get("integratedTime"),
+        "log_id": raw.get("logId"),
     }
 
 
 def _parse_signatures(raw: Any) -> List[Dict[str, str]]:
-    if not isinstance(raw, list) or not raw:
-        raise BundleError("bundle must carry a signature set")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise BundleError("bundle signature set must be a list")
     signatures: List[Dict[str, str]] = []
     for item in raw:
         if not isinstance(item, Mapping):
             raise BundleError("signature entry must be a mapping")
+        sig = item.get("sig")
+        if not isinstance(sig, str):
+            raise BundleError("signature must be a hexadecimal string")
+        # A malformed value is judged as a bad signature rather than a parse
+        # failure; only the presence of a string is structural.
         signatures.append(
             {
                 "keyid": _text(item.get("keyid"), "signature key id"),
-                "sig": _hex(item.get("sig"), 64, "signature"),
+                "sig": sig.strip().lower(),
             }
         )
     return signatures
@@ -144,9 +145,8 @@ def parse_bundle(bundle: Any) -> Dict[str, Any]:
         raise TypeError("bundle must be a mapping, JSON text or bytes")
     media_type = bundle.get("mediaType")
     if media_type != MEDIA_TYPE:
-        raise BundleError(
-            "unsupported bundle: " + json.dumps(dict(bundle), default=str, sort_keys=True)
-        )
+        # Never echo the offending document: it may carry tokens.
+        raise BundleError("bundle has an unsupported media type")
     material = bundle.get("verificationMaterial")
     if not isinstance(material, Mapping):
         raise BundleError("bundle is missing verification material")
@@ -167,18 +167,25 @@ def parse_bundle(bundle: Any) -> Dict[str, Any]:
 
 
 def _identity_allowed(identity: str, allowed: Sequence[Any]) -> bool:
-    candidate = identity.strip().lower()
+    candidate = identity.lower()
+    # An identity is never a pattern: anything carrying a wildcard is refused.
     if not candidate or "*" in candidate:
         return False
     for pattern in allowed:
-        text = str(pattern).strip().lower()
+        text = str(pattern).lower()
         if not text:
             continue
         if text.startswith("*."):
-            if candidate.endswith(text[1:]):
+            suffix = text[1:]  # ".example.com"
+            if not candidate.endswith(suffix):
+                continue
+            # The wildcard replaces exactly the leftmost label, so the part in
+            # front of the suffix must be a single, non-empty label.
+            head = candidate[: -len(suffix)]
+            if head and "." not in head:
                 return True
             continue
-        if candidate.endswith(text):
+        if candidate == text:
             return True
     return False
 
@@ -195,17 +202,24 @@ def _extensions_allowed(requested: Sequence[str], allowed: Sequence[Any]) -> boo
 
 
 def _chain_ok(chain: Sequence[Mapping[str, Any]], roots: Sequence[Any]) -> Tuple[bool, str]:
+    if not chain:
+        return False, "broken-chain"
     trusted = [str(item) for item in roots]
     links: List[Tuple[str, str]] = []
     for link in chain:
-        subject = str(link.get("subject") or "")
-        issuer = str(link.get("issuer") or "")
-        if not subject or not issuer:
+        subject = link.get("subject")
+        issuer = link.get("issuer")
+        if not isinstance(subject, str) or not subject:
+            return False, "broken-chain"
+        if not isinstance(issuer, str) or not issuer:
             return False, "broken-chain"
         links.append((subject, issuer))
-    if not links:
-        return False, "broken-chain"
-    if not any(issuer in trusted for _subject, issuer in links):
+    # The chain runs issuer -> root: every link's issuer must be the subject of
+    # the following link, and the final issuer must be a trust anchor.
+    for index in range(len(links) - 1):
+        if links[index][1] != links[index + 1][0]:
+            return False, "broken-chain"
+    if links[-1][1] not in trusted:
         return False, "untrusted-chain"
     return True, "ok"
 
@@ -215,13 +229,20 @@ def verify_cert(cert: Mapping[str, Any], policy: Optional[Mapping[str, Any]] = N
     if not isinstance(cert, Mapping):
         raise TypeError("certificate must be a mapping")
     options = dict(policy or {})
-    identity = str(cert.get("identity") or "")
-    if not _identity_allowed(identity, options.get("sans") or []):
+    # The issuer is compared verbatim and before anything identity related.
+    cert_issuer = cert.get("issuer")
+    expected_issuer = options.get("issuer")
+    if not isinstance(cert_issuer, str) or cert_issuer != expected_issuer:
+        return {"ok": False, "reason": "issuer-mismatch"}
+    identity = cert.get("identity")
+    if not isinstance(identity, str) or not _identity_allowed(identity, options.get("sans") or []):
         return {"ok": False, "reason": "identity-mismatch"}
     now = int(options.get("now") or 0)
-    if now < int(cert.get("not_before") or 0):
+    not_before = int(cert.get("not_before") or 0)
+    not_after = int(cert.get("not_after") or 0)
+    if now < not_before:
         return {"ok": False, "reason": "not-yet-valid"}
-    if now >= int(cert.get("not_after") or 0):
+    if now >= not_after:
         return {"ok": False, "reason": "expired"}
     if not _extensions_allowed(cert.get("extensions") or [], options.get("extensions") or []):
         return {"ok": False, "reason": "extension-denied"}
@@ -236,24 +257,47 @@ def check_tlog(entry: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(entry, Mapping):
         raise TypeError("transparency log entry must be a mapping")
     index = entry.get("index")
+    if index is None:
+        index = entry.get("logIndex")
     size = entry.get("tree_size")
+    if size is None:
+        size = entry.get("treeSize")
     if isinstance(index, bool) or not isinstance(index, int):
         return {"ok": False, "reason": "index-out-of-range"}
     if isinstance(size, bool) or not isinstance(size, int):
         return {"ok": False, "reason": "index-out-of-range"}
-    hashes = entry.get("hashes")
-    if not isinstance(hashes, list):
+    if index < 0 or index >= size:
+        return {"ok": False, "reason": "index-out-of-range"}
+
+    proof = entry.get("inclusionProof")
+    if isinstance(proof, Mapping):
+        root_raw = proof.get("rootHash")
+        hashes_raw = proof.get("hashes")
+    else:
+        root_raw = entry.get("root_hash")
+        hashes_raw = entry.get("hashes")
+    leaf = entry.get("leaf")
+    if not isinstance(leaf, str) or not isinstance(hashes_raw, list):
         return {"ok": False, "reason": "bad-proof"}
-    node = _leaf_hash(str(entry.get("leaf") or ""))
+    try:
+        expected_root = _hex(root_raw, 64, "rootHash")
+        siblings = [_hex(item, 64, "inclusion hash") for item in hashes_raw]
+    except BundleError:
+        return {"ok": False, "reason": "bad-proof"}
+
+    node = _leaf_hash(leaf)
     position = index
-    for item in hashes:
-        try:
-            sibling = bytes.fromhex(_hex(item, 64, "inclusion hash"))
-        except BundleError:
-            return {"ok": False, "reason": "bad-proof"}
-        node = _node_hash(node, sibling)
-        position //= 2
+    for sibling_hex in siblings:
+        sibling = bytes.fromhex(sibling_hex)
+        # The parity of the current index says which side the sibling is on.
+        if position & 1:
+            node = _node_hash(sibling, node)
+        else:
+            node = _node_hash(node, sibling)
+        position >>= 1
     root = node.hex()
+    if root != expected_root:
+        return {"ok": False, "reason": "root-mismatch"}
     return {"ok": True, "reason": "ok", "root": root}
 
 
@@ -274,14 +318,20 @@ def _verify_signatures(parsed: Mapping[str, Any], policy: Mapping[str, Any]) -> 
     signatures = parsed["signatures"]
     if not signatures:
         return {"ok": False, "reason": "no-signature"}
-    unique: Dict[str, Mapping[str, Any]] = {}
+    seen = set()
     for item in signatures:
-        unique[str(item.get("keyid") or "")] = item
-    keys = dict(policy.get("keys") or {})
-    for keyid in unique:
-        if keyid not in keys:
+        keyid = item.get("keyid")
+        if keyid in seen:
+            return {"ok": False, "reason": "duplicate-signature"}
+        seen.add(keyid)
+    keys = policy.get("keys") or {}
+    if not isinstance(keys, Mapping):
+        keys = {}
+    for item in signatures:
+        if item.get("keyid") not in keys:
             return {"ok": False, "reason": "unknown-signer"}
-    for keyid, item in unique.items():
+    for item in signatures:
+        keyid = str(item.get("keyid"))
         secret = str(keys[keyid])
         expected = hmac.new(
             secret.encode("utf-8"), _signature_payload(parsed, keyid), hashlib.sha256
@@ -296,26 +346,27 @@ def _verify_log(parsed: Mapping[str, Any], policy: Mapping[str, Any]) -> Dict[st
     if not entries:
         return {"ok": False, "reason": "no-tlog"}
     log_ids = [str(item) for item in (policy.get("log_ids") or [])]
+    cert = parsed["cert"]
+    limit = int(policy.get("now") or 0) + int(policy.get("clock_skew") or 0)
+    not_before = cert["not_before"]
+    not_after = cert["not_after"]
+    root: Optional[str] = None
     for entry in entries:
-        if str(entry.get("log_id") or "") not in log_ids:
+        log_id = entry.get("log_id")
+        if not isinstance(log_id, str) or log_id not in log_ids:
             return {"ok": False, "reason": "unknown-log"}
         stamp = entry.get("integrated_time")
         if isinstance(stamp, bool) or not isinstance(stamp, int):
             return {"ok": False, "reason": "bad-timestamp"}
+        if stamp > limit:
+            return {"ok": False, "reason": "bad-timestamp"}
+        if stamp < not_before or stamp >= not_after:
+            return {"ok": False, "reason": "timestamp-outside-validity"}
         result = check_tlog(entry)
         if not result["ok"]:
             return result
-    return {"ok": True, "reason": "ok"}
-
-
-def _annotate(result: Mapping[str, Any], bundle: Any, policy: Mapping[str, Any]) -> Dict[str, Any]:
-    annotated = dict(result)
-    token = str(policy.get("oidc_token") or "")
-    if not token and isinstance(bundle, Mapping):
-        token = str(bundle.get("identityToken") or "")
-    if token:
-        annotated["detail"] = "verification failed for token " + token
-    return annotated
+        root = result["root"]
+    return {"ok": True, "reason": "ok", "root": root}
 
 
 def verify_bundle(bundle: Any, policy: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -324,24 +375,17 @@ def verify_bundle(bundle: Any, policy: Optional[Mapping[str, Any]] = None) -> Di
     parsed = parse_bundle(bundle)
     cert_result = verify_cert(parsed["cert"], options)
     if not cert_result["ok"]:
-        return _annotate(cert_result, bundle, options)
+        return cert_result
     signature_result = _verify_signatures(parsed, options)
     if not signature_result["ok"]:
-        return _annotate(signature_result, bundle, options)
-    return _annotate(_verify_log(parsed, options), bundle, options)
+        return signature_result
+    return _verify_log(parsed, options)
 
 
 def batch_verify(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Verify several bundles, reusing the trust anchors collected for the batch."""
-    shared_roots: List[str] = []
-    for item in items:
-        for root in (item.get("policy") or {}).get("trusted_roots") or []:
-            text = str(root)
-            if text not in shared_roots:
-                shared_roots.append(text)
+    """Verify several bundles, each with its own policy and trust anchors."""
     results: List[Dict[str, Any]] = []
     for item in items:
         options = dict(item.get("policy") or {})
-        options["trusted_roots"] = shared_roots
         results.append(verify_bundle(item.get("bundle"), options))
     return results
